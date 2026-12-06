@@ -113,7 +113,7 @@ fun CleanerScreen(
                         "Evicts system caches" + when (state.rootAvailable) {
                             true -> " and trims every app's cache (root)."
                             false -> ". Root not available, so other apps' caches are left to the system."
-                            null -> ", and trims every app's cache if root is granted.",
+                            null -> ", and trims every app's cache if root is granted."
                         },
                         style = MaterialTheme.typography.bodyMedium,
                     )
