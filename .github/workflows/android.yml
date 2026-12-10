@@ -2,7 +2,9 @@ name: Android CI
 
 on:
   push:
-    branches: [ "main", "master" ]
+    branches: [ "main", "master", "Dev", "nightly" ]
+  pull_request:
+    branches: [ "main", "master", "Dev" ]
   workflow_dispatch:
 
 permissions:
@@ -12,35 +14,57 @@ concurrency:
   group: android-ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  ANDROID_PLATFORM: "platforms;android-37.0"
+  ANDROID_BUILD_TOOLS: "37.0.0"
+  BUILD_TOOLS_DIR: "37.0.0"
+
 jobs:
   build:
-    name: Build APK
+    name: Test & Build APKs
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     env:
       HAS_KEYSTORE: ${{ secrets.KEYSTORE_BASE64 != '' }}
+      # Optional repo variable: SHA-256 of the release signing certificate.
+      EXPECTED_SIGNER_DIGEST: ${{ vars.EXPECTED_SIGNER_DIGEST }}
+
     steps:
-      - uses: actions/checkout@v7
+      - name: Checkout
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
-      - uses: actions/setup-java@v5
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
         with:
           java-version: '21'
           distribution: 'temurin'
 
       - name: Install Android SDK components
         run: |
-          if [[ ! -f "$ANDROID_HOME/platforms/android-37.0/android.jar" || ! -x "$ANDROID_HOME/build-tools/37.0.0/apksigner" ]]; then
+          set -euo pipefail
+          if [[ ! -f "$ANDROID_HOME/platforms/android-37.0/android.jar" || ! -x "$ANDROID_HOME/build-tools/$BUILD_TOOLS_DIR/apksigner" ]]; then
             yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
-            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --channel=3 \
-              "platforms;android-37.0" \
-              "build-tools;37.0.0"
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+              "$ANDROID_PLATFORM" \
+              "build-tools;$ANDROID_BUILD_TOOLS"
           fi
 
-      - uses: gradle/actions/setup-gradle@v6
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
 
-      - run: chmod +x gradlew
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Run JVM unit tests
+        env:
+          JAVA_TOOL_OPTIONS: "--enable-native-access=ALL-UNNAMED"
+        run: ./gradlew :app:testDebugUnitTest --stacktrace
 
       - name: Restore release keystore
         if: env.HAS_KEYSTORE == 'true'
@@ -62,25 +86,68 @@ jobs:
           set -euo pipefail
           trap 'rm -rf .sign' EXIT
           if [ ! -f .sign/release.jks ]; then
-            echo "::warning::KEYSTORE_BASE64 not set: building an UNSIGNED release APK."
+            echo "::warning::KEYSTORE_BASE64 secret is not set — building an UNSIGNED release APK."
             unset SIGNING_KEYSTORE_FILE SIGNING_STORE_PASSWORD SIGNING_KEY_ALIAS SIGNING_KEY_PASSWORD
           fi
           ./gradlew :app:assembleRelease --stacktrace
 
-      - name: Show signer
+      - name: Verify release signature
         if: env.HAS_KEYSTORE == 'true'
         run: |
-          "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --print-certs \
-            app/build/outputs/apk/release/app-release.apk | grep -i "SHA-256"
+          set -euo pipefail
+          certs=$("$ANDROID_HOME/build-tools/$BUILD_TOOLS_DIR/apksigner" verify --print-certs \
+            app/build/outputs/apk/release/app-release.apk)
+          printf '%s\n' "$certs"
+          fingerprint=$(printf '%s\n' "$certs" \
+            | awk -F': *' '/certificate SHA-256 digest/ {print tolower($NF)}' \
+            | tr -d ': ' | sort -u)
+          echo "APK signer digest: ${fingerprint:-<none>}"
+          if [[ -n "${EXPECTED_SIGNER_DIGEST:-}" && "$fingerprint" != "$EXPECTED_SIGNER_DIGEST" ]]; then
+            echo "::error::APK signer does not match EXPECTED_SIGNER_DIGEST."
+            exit 1
+          fi
 
-      - name: Stage APK
+      - name: Stage release APK and checksums
         run: |
+          set -euo pipefail
           mkdir -p dist
-          cp app/build/outputs/apk/release/app-release*.apk dist/
+          if [ -f app/build/outputs/apk/release/app-release.apk ]; then
+            cp app/build/outputs/apk/release/app-release.apk dist/app-release.apk
+          else
+            cp app/build/outputs/apk/release/app-release-unsigned.apk dist/app-release-unsigned.apk
+          fi
           (cd dist && sha256sum -- *.apk > SHA256SUMS)
 
-      - uses: actions/upload-artifact@v7
+      - name: Attest release APK build provenance
+        if: github.event_name != 'pull_request'
+        id: provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
-          name: dsu-cleaner-apk
+          subject-path: dist/*.apk
+
+      - name: Stage provenance bundle
+        if: github.event_name != 'pull_request' && steps.provenance.outputs.bundle-path != ''
+        env:
+          BUNDLE_PATH: ${{ steps.provenance.outputs.bundle-path }}
+        run: cp -- "$BUNDLE_PATH" dist/dsu-cleaner-provenance.sigstore.json
+
+      - name: Archive release artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: outputs-apk-release
           path: dist/*
           if-no-files-found: error
+          overwrite: true
+
+      - name: Build debug APK
+        env:
+          JAVA_TOOL_OPTIONS: "--enable-native-access=ALL-UNNAMED"
+        run: ./gradlew :app:assembleDebug --stacktrace
+
+      - name: Archive debug artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: outputs-apk-debug
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          overwrite: true

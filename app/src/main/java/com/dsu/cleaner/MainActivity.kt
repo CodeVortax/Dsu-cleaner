@@ -1,5 +1,7 @@
 package com.dsu.cleaner
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.os.Bundle
 import android.widget.Toast
@@ -32,10 +34,21 @@ class MainActivity : ComponentActivity() {
                     state = state,
                     onImage = vm::setImage,
                     onUserdata = vm::setUserdata,
+                    onReserve = vm::setReserve,
                     onFreeUp = vm::freeUp,
                     onWipeDsu = vm::wipeDsu,
+                    onPickImage = vm::pickImage,
+                    onReset = vm::resetDefaults,
+                    onCopyReport = { copyReport() },
+                    onScanFolder = vm::scanFolder,
+                    onDeleteFile = vm::deleteScannedFile,
+                    onUseFile = vm::useScannedFile,
                     onReturn = { finish() },
                     onOpenSnap = { openSnap(state) },
+                    onRefresh = {
+                        vm.refresh()
+                        vm.checkRoot(force = true)
+                    },
                 )
             }
         }
@@ -52,6 +65,12 @@ class MainActivity : ComponentActivity() {
         .putExtra(C.EXTRA_REQUIRED_BYTES, s.requiredBytes)
         .putExtra(C.EXTRA_MISSING_BYTES, s.missingBytes)
         .putExtra(C.EXTRA_FREED_BYTES, s.freedBytes)
+
+    private fun copyReport() {
+        val clipboard = getSystemService(ClipboardManager::class.java) ?: return
+        clipboard.setPrimaryClip(ClipData.newPlainText("Dsu Cleaner report", vm.report()))
+        Toast.makeText(this, "Report copied", Toast.LENGTH_SHORT).show()
+    }
 
     private fun openSnap(s: UiState) {
         val launch = packageManager.getLaunchIntentForPackage(C.SNAP_PACKAGE)
